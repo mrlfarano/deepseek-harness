@@ -16,7 +16,8 @@ import { API_PATH, apply, HOST_EVENTS_PATH, inject, MUX_EVENTS_PATH, type HostCo
 function fakeHttpServer(
   routes: WebRoute[],
   upgrades: WebUpgradeRoute[],
-): Pick<WebServer, 'register' | 'registerUpgrade' | 'tapIndex' | 'port'> {
+  host: '127.0.0.1' | '0.0.0.0' = '127.0.0.1',
+): Pick<WebServer, 'register' | 'registerUpgrade' | 'tapIndex' | 'port' | 'host'> {
   return {
     register(route) {
       if (routes.some(candidate => candidate.kind === route.kind && candidate.path === route.path)) {
@@ -31,6 +32,7 @@ function fakeHttpServer(
     },
     tapIndex: () => () => {},
     port: 0,
+    host,
   }
 }
 
@@ -74,7 +76,7 @@ function fakeResponse(): { response: ServerResponse; state: { status?: number; b
   return { response, state }
 }
 
-async function mounted(config?: { trustedHosts?: string[] }): Promise<{
+async function mounted(config?: { trustedHosts?: string[]; privilegedIdentityLogins?: string[] }): Promise<{
   routes: WebRoute[]
   upgrades: WebUpgradeRoute[]
   dispose: () => Promise<void>
@@ -190,6 +192,49 @@ describe('connection node half', () => {
     await routes[0]!.handler(fakeRequest({ host: 'harness.example' }), read.response)
     expect(read.state.status).not.toBe(403)
     await dispose()
+  })
+
+  it('accepts a privileged method behind a proxy-attested operator login, rejects everyone else', async () => {
+    // Reverse-proxy shape: the proxy terminates TLS for a non-loopback Host
+    // and attests the verified login on the loopback socket. The allowlisted
+    // login reaches the bridge (the carrier-level 404 from the empty proxy
+    // proves the privileged pinning passed); any other attestation — or none,
+    // or a plain spoof attempt — stays 403.
+    const { routes, dispose } = await mounted({ trustedHosts: ['harness.example'], privilegedIdentityLogins: ['owner@example.com'] })
+    const allowed = fakeResponse()
+    await routes[0]!.handler(
+      fakeRequest({ host: 'harness.example', 'tailscale-user-login': 'owner@example.com' }, `${API_PATH}/settings.describe`),
+      allowed.response,
+    )
+    expect(allowed.state.status).toBe(404)
+
+    for (const headers of [
+      { host: 'harness.example', 'tailscale-user-login': 'guest@example.com' },
+      { host: 'harness.example' },
+      // A login header without proxy transit is the spoof shape: on a real
+      // loopback bind the fence already trusts the caller, and here the
+      // Host fence rejects the authority outright.
+      { host: 'stranger.example', 'tailscale-user-login': 'owner@example.com' },
+    ]) {
+      const denied = fakeResponse()
+      await routes[0]!.handler(fakeRequest(headers, `${API_PATH}/settings.describe`), denied.response)
+      expect(denied.state.status).toBe(403)
+      expect(denied.state.body).toBe('forbidden')
+    }
+    await dispose()
+  })
+
+  it('fails the load when identity logins are configured against a non-loopback bind', async () => {
+    // The attestation header is only unforgeable when the proxy is the sole
+    // reachable client, which the loopback bind guarantees; any other bind
+    // must refuse the combination loudly instead of widening trust silently.
+    const ctx = new Context()
+    const routes: WebRoute[] = []
+    ctx.provide('webServer', fakeHttpServer(routes, [], '0.0.0.0') as WebServer)
+    ctx.provide('apiProxy', {} as unknown as ApiProxy)
+    const fiber = ctx.plugin({ inject: [...inject], apply }, { privilegedIdentityLogins: ['owner@example.com'] })
+    await expect(fiber).rejects.toThrow(/requires the loopback webserver bind/)
+    expect(routes).toHaveLength(0)
   })
 
   it('passes loopback and declared-authority requests through to the bridge', async () => {

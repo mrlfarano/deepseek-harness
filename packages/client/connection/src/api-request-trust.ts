@@ -17,7 +17,7 @@ import type { IncomingHttpHeaders } from 'node:http'
 import { isLoopbackHostname } from './loopback-hostname.ts'
 
 /** The request facts the fence reads from either HTTP representation. */
-interface ApiTrustRequest {
+export interface ApiTrustRequest {
   headers: IncomingHttpHeaders | Headers
 }
 
@@ -120,4 +120,26 @@ export function isTrustedApiRequest(request: ApiTrustRequest, trustedHosts: read
   } catch {
     return false
   }
+}
+
+/**
+ * Whether a trusted reverse proxy has attested one of the configured operator
+ * logins for this request, through the identity header it injects on the
+ * loopback socket (for example `tailscale serve` writing `Tailscale-User-Login`
+ * with the tailnet-verified login, overwriting any client-supplied value).
+ *
+ * This is attestation, not header presence: the login must match the
+ * configured allowlist exactly, and the caller is responsible for the
+ * precondition that makes the header unforgeable — the webserver must bind
+ * loopback so nothing but the proxy can reach the socket and claim to be it.
+ * `apply` enforces that precondition at load time.
+ * @param request - Node HTTP or Fetch request facts (headers).
+ * @param logins - operator logins the deployment treats as equivalent to the
+ * loopback user for privileged methods; empty (the default) never matches.
+ * @returns true when the proxy attested an allowlisted login.
+ */
+export function isTrustedProxyIdentity(request: ApiTrustRequest, logins: readonly string[]): boolean {
+  if (logins.length === 0) return false
+  const login = header(request.headers, 'tailscale-user-login')
+  return login !== undefined && logins.includes(login)
 }

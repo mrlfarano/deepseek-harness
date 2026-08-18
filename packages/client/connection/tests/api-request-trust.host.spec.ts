@@ -1,7 +1,7 @@
 /** Behavior of the /api browser-trust fence (rebinding + cross-site defense). */
 
 import { describe, expect, it } from 'vitest'
-import { assertTrustedAuthority, isTrustedApiRequest } from '../src/api-request-trust.ts'
+import { assertTrustedAuthority, isTrustedApiRequest, isTrustedProxyIdentity } from '../src/api-request-trust.ts'
 
 function request(headers: Record<string, string | undefined>): { headers: Record<string, string | undefined> } {
   return { headers }
@@ -104,5 +104,23 @@ describe('isTrustedApiRequest', () => {
     expect(isTrustedApiRequest(request({ ...markers, host: 'bad host' }), [])).toBe(false)
     expect(isTrustedApiRequest(request({ ...markers, host: '127.0.0.999' }), [])).toBe(false)
     expect(isTrustedApiRequest(request({ ...markers, host: '128.0.0.1' }), [])).toBe(false)
+  })
+})
+
+describe('isTrustedProxyIdentity', () => {
+  it('matches only an exactly attested allowlisted login', () => {
+    const logins = ['owner@example.com']
+    expect(isTrustedProxyIdentity(request({ 'tailscale-user-login': 'owner@example.com' }), logins)).toBe(true)
+    expect(isTrustedProxyIdentity(request({ 'tailscale-user-login': 'guest@example.com' }), logins)).toBe(false)
+    // Exact match, deliberately: logins are case-sensitive identities, and a
+    // case-insensitive compare would quietly broaden the allowlist.
+    expect(isTrustedProxyIdentity(request({ 'tailscale-user-login': 'Owner@Example.com' }), logins)).toBe(false)
+    expect(isTrustedProxyIdentity(request({ 'Tailscale-User-Login': 'owner@example.com' }), logins)).toBe(false)
+    expect(isTrustedProxyIdentity(request({}), logins)).toBe(false)
+  })
+
+  it('never matches an empty allowlist regardless of headers', () => {
+    expect(isTrustedProxyIdentity(request({ 'tailscale-user-login': 'owner@example.com' }), [])).toBe(false)
+    expect(isTrustedProxyIdentity(request({}), [])).toBe(false)
   })
 })

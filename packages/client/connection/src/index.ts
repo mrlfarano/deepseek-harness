@@ -7,7 +7,7 @@ import type { WebRoute, WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
 import { toFetchHandler } from '@deepseek-ai/dsh-host-apiproxy'
 import { API_PATH, HOST_EVENTS_PATH, MUX_EVENTS_PATH } from './api-path.ts'
 import { bridge, DEFAULT_MAX_REQUEST_BODY_BYTES } from './http-bridge.ts'
-import { assertTrustedAuthority, isTrustedApiRequest } from './api-request-trust.ts'
+import { assertTrustedAuthority, isTrustedApiRequest, isTrustedProxyIdentity } from './api-request-trust.ts'
 import { HostConnectionService } from './rpc-host.ts'
 import { rejectWebSocketUpgrade, WebSocketDownlinks } from './websocket-downlink.ts'
 
@@ -57,12 +57,26 @@ export interface ConnectionConfig {
    * that is not a bare, canonical authority fails the plugin load.
    */
   trustedHosts?: string[]
+  /**
+   * Operator logins a trusted reverse proxy attests on the loopback socket
+   * (for example the `Tailscale-User-Login` value `tailscale serve` injects
+   * with the tailnet-verified login). A privileged-method request whose
+   * proxy-attested login is in this list is treated as operator-equivalent
+   * even when its Host is not loopback. Empty (the default) preserves the
+   * loopback-only pinning exactly.
+   *
+   * The header is only unforgeable when nothing but the proxy can reach the
+   * webserver socket, so a non-empty list requires the loopback bind and
+   * fails the load otherwise.
+   */
+  privilegedIdentityLogins?: string[]
   /** Maximum buffered JSON body for every `/api` request. */
   maxRequestBodyBytes?: number
 }
 
 export const Config: z<ConnectionConfig> = z.object({
   trustedHosts: z.array(String).default([]),
+  privilegedIdentityLogins: z.array(String).default([]),
   maxRequestBodyBytes: z.natural().min(1).default(DEFAULT_MAX_REQUEST_BODY_BYTES),
 })
 
@@ -75,8 +89,11 @@ export const Config: z<ConnectionConfig> = z.object({
  * environment-variable name is configured and where from, which is
  * reconnaissance no anonymous caller should have. `trustedHosts` is a
  * DNS-rebinding fence, explicitly not authentication, so the whole
- * configuration plane stays loopback-same-origin until a real authentication
- * layer exists. `llm.discoverModels` belongs to that plane on both counts: it
+ * configuration plane stays loopback-same-origin until an authentication
+ * layer exists — the one opt-in escape is `privilegedIdentityLogins`: a
+ * verified operator login attested by a trusted reverse proxy on the
+ * loopback socket (see `isTrustedProxyIdentity`), which is operator
+ * equivalence, not anonymous reach. `llm.discoverModels` belongs to that plane on both counts: it
  * carries a draft credential, and it makes the HOST issue a GET to a URL the
  * caller chose and reports back the status or the parsed body — an anonymous
  * LAN caller would have a probe for whatever the host can reach and the
@@ -130,10 +147,22 @@ const PRIVILEGED_METHODS = new Set([
 export function apply(ctx: Context, config?: ConnectionConfig): void {
   // The Loader resolves schema defaults; hand-built test contexts may pass none.
   const trustedHosts = config?.trustedHosts ?? []
+  const privilegedIdentityLogins = config?.privilegedIdentityLogins ?? []
   const maxRequestBodyBytes = config?.maxRequestBodyBytes ?? DEFAULT_MAX_REQUEST_BODY_BYTES
   // Config boundary: a malformed entry fails the load loudly here rather than
   // silently authorizing its hostname prefix at request time.
   for (const entry of trustedHosts) assertTrustedAuthority(entry)
+  // Config boundary for the identity authority: the proxy's attestation header
+  // is trustworthy only when the proxy is the only client that can reach the
+  // socket, which the loopback bind guarantees (the webserver schema offers no
+  // other private bind). Refuse the combination loudly instead of widening
+  // trust silently: on any other bind the header is client-controlled.
+  if (privilegedIdentityLogins.length > 0 && ctx.webServer.host !== '127.0.0.1') {
+    throw new Error(
+      'client-connection: privilegedIdentityLogins requires the loopback webserver bind; '
+      + 'proxy identity headers are spoofable on any socket a non-proxy client can reach',
+    )
+  }
   if (ctx.get('apiProxy') !== undefined) assertImageBodyCapacity(ctx, maxRequestBodyBytes)
   const connection = new HostConnectionService(ctx, trustedHosts)
   const fetchHandler = connection.createSharedFetchHandler(API_PATH, {
@@ -144,7 +173,8 @@ export function apply(ctx: Context, config?: ConnectionConfig): void {
         : undefined
       if (method !== undefined
         && PRIVILEGED_METHODS.has(method)
-        && !isTrustedApiRequest(request, [])) {
+        && !isTrustedApiRequest(request, [])
+        && !isTrustedProxyIdentity(request, privilegedIdentityLogins)) {
         return new Response('forbidden', { status: 403 })
       }
       if (request.method === 'GET' && (pathname === MUX_EVENTS_PATH || pathname === HOST_EVENTS_PATH)) {
