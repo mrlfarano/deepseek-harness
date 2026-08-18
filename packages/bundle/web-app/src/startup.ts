@@ -27,6 +27,8 @@ export interface WebStartupValues {
   port?: number
   /** Explicit `--trusted-host` authorities, in argument order. */
   trustedHosts: string[]
+  /** `--external-url`, absent when the invocation did not name one. */
+  externalUrl?: string
 }
 
 /** The web flag family, as commander parsed it. */
@@ -34,6 +36,7 @@ interface WebOptions {
   host?: string
   port?: string
   trustedHost?: string[]
+  externalUrl?: string
 }
 
 /**
@@ -48,10 +51,12 @@ function webCommand(): Command {
     .option('--host <host>', 'bind host')
     .option('--port <port>', 'listen port; pass 0 to let the OS pick a free one')
     .option('--trusted-host <authority...>', 'extra authority the /api browser-trust fence accepts (host or host:port; repeatable)')
+    .option('--external-url <url>', 'external origin a reverse proxy publishes for this GUI (scheme://host[:port]); becomes the canonical user-facing URL')
     .addHelpText('after', `
 Examples:
   dsh --profile web                          serve on the composed host and port
   dsh --profile web --port 8080              serve on another port
+  dsh --profile web --external-url https://host.tailnet.ts.net:8443   serve behind a reverse proxy
 `)
 }
 
@@ -72,10 +77,28 @@ export function apply(ctx: Context): void {
     if (options.port !== undefined && !/^\d+$/.test(options.port)) {
       program.error(`error: --port must be a number, got ${JSON.stringify(options.port)}`)
     }
+    let externalUrl: string | undefined
+    if (options.externalUrl !== undefined) {
+      // Fail the invocation loudly on anything WHATWG parsing would silently
+      // reinterpret (a bare host, a path, query, or fragment): the value is
+      // narrated verbatim downstream, so a half-parsed origin must never
+      // reach the prompt, DSH_WEB_URL, or the URL line.
+      try {
+        const parsed = new URL(options.externalUrl)
+        if (!/^https?:$/.test(parsed.protocol) || parsed.username !== '' || parsed.password !== ''
+          || (parsed.pathname !== '/' && parsed.pathname !== '') || parsed.search !== '' || parsed.hash !== '') {
+          throw new Error('not a bare http(s) origin')
+        }
+        externalUrl = parsed.origin
+      } catch {
+        program.error(`error: --external-url must be a bare http(s) origin like https://host:port, got ${JSON.stringify(options.externalUrl)}`)
+      }
+    }
     ctx.provide(WEB_STARTUP_SERVICE, {
       ...options.host !== undefined && { host: options.host },
       ...options.port !== undefined && { port: Number(options.port) },
       trustedHosts: options.trustedHost ?? [],
+      ...externalUrl !== undefined && { externalUrl },
     } satisfies WebStartupValues)
   })
   parseCmdline(ctx, program)

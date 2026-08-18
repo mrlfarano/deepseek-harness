@@ -47,12 +47,26 @@ export interface Config {
   surfaceContext: boolean
   /** Explicit `--trusted-host` authorities from this invocation. */
   trustedHosts: string[]
+  /**
+   * External origin a reverse proxy publishes for this GUI (for example
+   * `https://host.tailnet.ts.net:8443` in front of a loopback bind). When
+   * set, it becomes the canonical user-facing URL — the one the surface
+   * prompt names, `DSH_WEB_URL` carries, and the URL line prints first —
+   * because the loopback URL is unreachable from the operator's browser in
+   * such deployments. The loopback URL stays accurate for same-host use and
+   * remains the fallback when this is unset.
+   */
+  externalUrl?: string
 }
 
 export const Config: z<Config> = z.object({
   printUrl: z.boolean().default(true),
   surfaceContext: z.boolean().default(true),
   trustedHosts: z.array(String).default([]),
+  // No default and no required: a bare string key accepts both an absent key
+  // and an explicitly undefined one (the shape the loader's `!!js` produces),
+  // leaving `config.externalUrl` undefined when unset.
+  externalUrl: z.string(),
 })
 
 /** Bind-dependent Web values shared by the trust fence and URL display. */
@@ -112,6 +126,18 @@ function localWebUrl(ctx: Context): string {
   return `http://${LOOPBACK_HOST}:${String(port)}`
 }
 
+/**
+ * Resolve the canonical user-facing URL: the declared external surface when a
+ * reverse proxy publishes one, else the loopback URL. Load-time validation
+ * already rejected anything WHATWG parsing would silently reinterpret, so
+ * the configured value is used verbatim.
+ * @param ctx - plugin context carrying the webServer service.
+ * @param config - validated {@link Config}.
+ */
+function canonicalWebUrl(ctx: Context, config: Config): string {
+  return config.externalUrl ?? localWebUrl(ctx)
+}
+
 /** Dist location is workspace knowledge of this bundle: resolved through the frontend package exports, not configured. */
 function resolveDistIndex(): string {
   const require = createRequire(import.meta.url)
@@ -143,16 +169,16 @@ export function apply(ctx: Context, config: Config): void {
       promptCtx.systemPrompt.section({
         name: 'app:web-surface',
         order: -98,
-        text: () => webSurfacePrompt(localWebUrl(promptCtx)),
+        text: () => webSurfacePrompt(canonicalWebUrl(promptCtx, config)),
       })
     })
     ctx.inject(['shellEnv'], (runtimeCtx) => {
       runtimeCtx.shellEnv.register({
         name: 'web-runtime',
         variables: {
-          [DSH_WEB_URL]: { description: 'Canonical local URL of the DeepSeek Harness Web GUI serving this session.' },
+          [DSH_WEB_URL]: { description: 'Canonical user-facing URL of the DeepSeek Harness Web GUI serving this session (the declared external surface when a reverse proxy publishes one).' },
         },
-        resolve: () => ({ [DSH_WEB_URL]: localWebUrl(runtimeCtx) }),
+        resolve: () => ({ [DSH_WEB_URL]: canonicalWebUrl(runtimeCtx, config) }),
       })
     })
   }
@@ -165,7 +191,13 @@ export function apply(ctx: Context, config: Config): void {
       // Reuse the exact LAN snapshot provided to the /api trust fence.
       const lanCandidate = runtime.lanAddresses[0]
       const port = ctx.webServer.port
-      console.log(`dsh web: ${localWebUrl(ctx)}${lanCandidate === undefined ? '' : ` (LAN: http://${lanCandidate}:${String(port)})`}`)
+      // An external surface leads because it is the only form the operator's
+      // browser can reach; the loopback (and LAN) forms remain as local hints.
+      const hints = [
+        config.externalUrl === undefined ? undefined : `local: ${localWebUrl(ctx)}`,
+        lanCandidate === undefined ? undefined : `LAN: http://${lanCandidate}:${String(port)}`,
+      ].filter(hint => hint !== undefined)
+      console.log(`dsh web: ${canonicalWebUrl(ctx, config)}${hints.length === 0 ? '' : ` (${hints.join(', ')})`}`)
     }
     // This row's own activation can precede a sibling failure. The app owns
     // readiness by waiting for its Loader tree, or prints at once in a

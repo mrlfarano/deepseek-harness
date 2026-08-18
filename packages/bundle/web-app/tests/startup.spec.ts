@@ -136,4 +136,27 @@ describe('web command-line provider', () => {
     expect(observed.readerConfig).toBeUndefined()
     expect(observed.exits).toEqual([1])
   })
+
+  it('publishes --external-url as a normalized bare origin', async () => {
+    const { values, observed } = await bootProvider([
+      '--external-url', 'https://Host.Tailnet.ts.net:8443/',
+    ])
+    expect(values?.externalUrl).toBe('https://host.tailnet.ts.net:8443')
+    expect(observed.exits).toEqual([])
+  })
+
+  it('rejects an --external-url that is not a bare http(s) origin', async () => {
+    for (const bad of [
+      'host.tailnet.ts.net', // no scheme: a hostname, not a URL
+      'https://host.tailnet.ts.net/gui', // a path would be silently narrated
+      'ftp://host', // non-http scheme
+      'https://user:pass@host', // credentials do not belong in narration
+      'https://host?q=1#f', // query and fragment are not origin material
+    ]) {
+      const { values, observed } = await bootProvider(['--external-url', bad])
+      expect(observed.out).toContain('--external-url must be a bare http(s) origin', `case: ${JSON.stringify(bad)}`)
+      expect(values).toBeUndefined()
+      expect(observed.exits).toEqual([1])
+    }
+  })
 })

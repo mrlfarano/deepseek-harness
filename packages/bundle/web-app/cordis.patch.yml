@@ -134,6 +134,9 @@
         printUrl: true
         surfaceContext: true
         trustedHosts: !!js ctx.webStartup.trustedHosts
+        # The declared external surface (reverse-proxy deployments); absent
+        # keeps the loopback URL canonical, exactly as before.
+        externalUrl: !!js ctx.webStartup.externalUrl
 
     # The client-plugin reload chain, always mounted: it is idle until a
     # rebuild watcher (pnpm run dev:web) actually rewrites client bundles. It

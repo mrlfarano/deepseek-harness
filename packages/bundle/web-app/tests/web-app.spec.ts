@@ -107,6 +107,59 @@ describe('web-app runtime glue', () => {
     await ctx.fiber.dispose()
   })
 
+  it('narrates a declared external surface: the URL line, prompt section, and DSH_WEB_URL carry it', async () => {
+    // Reverse-proxy deployments publish an origin the operator's browser can
+    // reach; loopback stays only as a local hint, because the remote browser
+    // cannot resolve it at all.
+    stageDist()
+    const ctx = new Context()
+    ctx.provide('webServer', fakeHttpServer().server)
+    const contributions: BashContribution[] = []
+    ctx.provide('shellEnv', {
+      register: (contribution: BashContribution) => {
+        contributions.push(contribution)
+        return () => {}
+      },
+    } as never)
+    provideLoader(ctx)
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+    apply(ctx, new Config({ printUrl: true, surfaceContext: true, trustedHosts: [], externalUrl: 'https://host.tailnet.ts.net:8443' }))
+    await ctx.plugin(SystemPrompt, { persona: '' })
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(log).toHaveBeenCalledWith('dsh web: https://host.tailnet.ts.net:8443 (local: http://127.0.0.1:4567)')
+    const assembly = await ctx.systemPrompt.assemble()
+    const section = assembly.sections.find(entry => entry.name === 'app:web-surface')
+    expect(section?.text).toContain('https://host.tailnet.ts.net:8443')
+    const webRuntime = contributions.find(contribution => contribution.name === 'web-runtime')
+    expect(webRuntime?.resolve()).toEqual({ DSH_WEB_URL: 'https://host.tailnet.ts.net:8443' })
+    await ctx.fiber.dispose()
+  })
+
+  it('treats an explicitly undefined externalUrl exactly like absence (the loader shape)', async () => {
+    // The bundle patch reads `ctx.webStartup.externalUrl`, which evaluates to
+    // undefined when the invocation passed no flag; the config key then
+    // arrives present-but-undefined and must behave as unset everywhere.
+    stageDist()
+    const ctx = new Context()
+    ctx.provide('webServer', fakeHttpServer().server)
+    const contributions: BashContribution[] = []
+    ctx.provide('shellEnv', {
+      register: (contribution: BashContribution) => {
+        contributions.push(contribution)
+        return () => {}
+      },
+    } as never)
+    provideLoader(ctx)
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+    apply(ctx, new Config({ printUrl: true, surfaceContext: true, trustedHosts: [], externalUrl: undefined }))
+    await ctx.plugin(SystemPrompt, { persona: '' })
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(log).toHaveBeenCalledWith('dsh web: http://127.0.0.1:4567')
+    const webRuntime = contributions.find(contribution => contribution.name === 'web-runtime')
+    expect(webRuntime?.resolve()).toEqual({ DSH_WEB_URL: 'http://127.0.0.1:4567' })
+    await ctx.fiber.dispose()
+  })
+
   it('stays quiet with printUrl off', async () => {
     stageDist()
     const ctx = new Context()
